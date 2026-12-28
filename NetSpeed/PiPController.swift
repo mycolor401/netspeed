@@ -126,23 +126,63 @@ final class PiPController: NSObject, ObservableObject {
 
         let renderer = UIGraphicsImageRenderer(size: size)
         let image = renderer.image { ctx in
-            // Dark gradient so the floating window matches the glass UI.
+            // Faux Liquid Glass: a PiP frame is just a bitmap, it cannot use
+            // the real glassEffect material or refract the app underneath.
+            // Fake it statically per frame: vertical translucent gradient
+            // (lighter at the top, like light catching glass), a bright
+            // top highlight line, and a hairline white border.
+            let baseAlpha: CGFloat = mode == .bar ? 0.78 : 0.92
             let colors = [
-                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: mode == .bar ? 0.82 : 0.96).cgColor,
-                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: mode == .bar ? 0.82 : 0.96).cgColor
+                UIColor(red: 0.16, green: 0.24, blue: 0.34, alpha: baseAlpha).cgColor,
+                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: baseAlpha).cgColor,
+                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: baseAlpha).cgColor
             ] as CFArray
             if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                         colors: colors, locations: [0, 1]) {
+                                         colors: colors, locations: [0, 0.45, 1]) {
                 ctx.cgContext.drawLinearGradient(
                     gradient,
                     start: .zero,
-                    end: CGPoint(x: size.width, y: size.height),
+                    end: CGPoint(x: 0, y: size.height),
                     options: []
                 )
             } else {
                 UIColor.black.withAlphaComponent(0.9).setFill()
                 ctx.fill(CGRect(origin: .zero, size: size))
             }
+            // Top sheen: soft white wash fading out over the upper third.
+            let sheen = [
+                UIColor.white.withAlphaComponent(0.20).cgColor,
+                UIColor.white.withAlphaComponent(0).cgColor
+            ] as CFArray
+            if let sheenGradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                              colors: sheen, locations: [0, 1]) {
+                ctx.cgContext.saveGState()
+                ctx.cgContext.clip(to: CGRect(x: 0, y: 0,
+                                              width: size.width,
+                                              height: size.height * 0.38))
+                ctx.cgContext.drawLinearGradient(
+                    sheenGradient,
+                    start: .zero,
+                    end: CGPoint(x: 0, y: size.height * 0.38),
+                    options: []
+                )
+                ctx.cgContext.restoreGState()
+            }
+            // Hairline border + crisp top highlight, inset so the system
+            // PiP corner rounding doesn't clip them away.
+            let cornerRadius: CGFloat = mode == .bar ? 28 : 36
+            let borderRect = CGRect(origin: .zero, size: size).insetBy(dx: 1.5, dy: 1.5)
+            let border = UIBezierPath(roundedRect: borderRect, cornerRadius: cornerRadius)
+            UIColor.white.withAlphaComponent(0.28).setStroke()
+            border.lineWidth = 1.5
+            border.stroke()
+            let highlight = UIBezierPath()
+            highlight.move(to: CGPoint(x: cornerRadius, y: 2))
+            highlight.addLine(to: CGPoint(x: size.width - cornerRadius, y: 2))
+            UIColor.white.withAlphaComponent(0.55).setStroke()
+            highlight.lineWidth = 2
+            highlight.lineCapStyle = .round
+            highlight.stroke()
             let downAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .semibold),
                 .foregroundColor: UIColor.systemGreen
