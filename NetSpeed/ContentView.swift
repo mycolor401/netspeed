@@ -248,8 +248,8 @@ struct ContentView: View {
             .foregroundStyle(.white.opacity(0.7))
 
             PiPHostView(controller: pip)
-                .frame(width: pip.mode == .bar ? 320 : 260,
-                       height: pip.mode == .bar ? 55 : 130)
+                .frame(width: pip.mode == .bar ? 220 : 260,
+                       height: pip.mode == .bar ? 30 : 130)
                 .animation(.spring(response: 0.35, dampingFraction: 0.8), value: pip.mode)
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)

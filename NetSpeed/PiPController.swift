@@ -44,13 +44,14 @@ final class PiPController: NSObject, ObservableObject {
     private var renderTimer: Timer?
     weak var monitor: NetworkMonitor?
 
-    /// Render size per mode. Bar is 560x96 (~5.8:1): wider ratios get
+    /// Render size per mode. Bar is 640x80 (8:1): wider ratios get
     /// letterboxed/clamped by the system PiP window, this stays a strip
     /// while remaining inside what PiP accepts.
     private var size: CGSize {
-        mode == .bar ? CGSize(width: 560, height: 96) : CGSize(width: 320, height: 160)
+        mode == .bar ? CGSize(width: 640, height: 80) : CGSize(width: 320, height: 160)
     }
     private var lastRenderedText = ""
+    private var lastEnqueueAt = Date.distantPast
 
     func attach(to view: UIView) {
         if displayLayer.superlayer == nil {
@@ -65,6 +66,7 @@ final class PiPController: NSObject, ObservableObject {
                 timebaseOut: &timebase
             )
             if let timebase {
+                CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
                 CMTimebaseSetRate(timebase, rate: 1.0)
                 displayLayer.controlTimebase = timebase
             }
@@ -148,8 +150,13 @@ final class PiPController: NSObject, ObservableObject {
         let downText = "↓ " + NetworkMonitor.format(monitor.download)
         let upText = "↑ " + NetworkMonitor.format(monitor.upload)
         let frameKey = "\(mode)|\(downText)|\(upText)|\(monitor.connectionType)"
-        if frameKey == lastRenderedText { return }
-        lastRenderedText = frameKey
+        // Force a frame at least every 5s even if text is unchanged:
+        // if the one frame that mattered was dropped (layer not ready
+        // during PiP start), dedup must not starve the window forever
+        // on a black background while speed sits at 0 B/s.
+        let now = Date()
+        if frameKey == lastRenderedText,
+           now.timeIntervalSince(lastEnqueueAt) < 5 { return }
 
         let renderer = UIGraphicsImageRenderer(size: size)
         let image = renderer.image { ctx in
@@ -158,11 +165,11 @@ final class PiPController: NSObject, ObservableObject {
             // Fake it statically per frame: vertical translucent gradient
             // (lighter at the top, like light catching glass), a bright
             // top highlight line, and a hairline white border.
-            let baseAlpha: CGFloat = mode == .bar ? 0.78 : 0.92
+            let baseAlpha: CGFloat = mode == .bar ? 0.88 : 0.94
             let colors = [
-                UIColor(red: 0.16, green: 0.24, blue: 0.34, alpha: baseAlpha).cgColor,
-                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: baseAlpha).cgColor,
-                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: baseAlpha).cgColor
+                UIColor(red: 0.22, green: 0.36, blue: 0.52, alpha: baseAlpha).cgColor,
+                UIColor(red: 0.10, green: 0.20, blue: 0.32, alpha: baseAlpha).cgColor,
+                UIColor(red: 0.05, green: 0.12, blue: 0.20, alpha: baseAlpha).cgColor
             ] as CFArray
             if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
                                          colors: colors, locations: [0, 0.45, 1]) {
@@ -221,11 +228,11 @@ final class PiPController: NSObject, ObservableObject {
             if mode == .bar {
                 // One line, vertically centred: ↓ green, ↑ orange.
                 let barDown: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 42, weight: .semibold),
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 38, weight: .semibold),
                     .foregroundColor: UIColor.systemGreen
                 ]
                 let barUp: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 42, weight: .regular),
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 38, weight: .regular),
                     .foregroundColor: UIColor.systemOrange
                 ]
                 let d = downText as NSString
@@ -268,8 +275,15 @@ final class PiPController: NSObject, ObservableObject {
             displayLayer.flush()
             lastRenderedText = ""
         }
+        // Only mark the frame as rendered AFTER it is actually enqueued.
+        // Previously the dedup key was set before this guard: the frame
+        // rendered in didStart was dropped (layer not ready yet), the
+        // key stuck, and with speed at 0 B/s every later frame was
+        // deduped away — PiP stayed pure black with no text.
         guard displayLayer.isReadyForMoreMediaData else { return }
         displayLayer.enqueue(sample)
+        lastRenderedText = frameKey
+        lastEnqueueAt = Date()
     }
 
     private static func pixelBuffer(from cgImage: CGImage, size: CGSize) -> CVPixelBuffer? {
@@ -325,7 +339,18 @@ final class PiPController: NSObject, ObservableObject {
             formatDescription: format,
             sampleTiming: &timing,
             sampleBufferOut: &sample
-        ) == noErr else { return nil }
+        ) == noErr, let sample else { return nil }
+        // Present on enqueue regardless of timebase arithmetic: this is
+        // a 1fps status readout, not lip-sync video. Without it a
+        // timebase/PTS mismatch leaves the window black.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0),
+                                     to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
         return sample
     }
 }
