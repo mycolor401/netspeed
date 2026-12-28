@@ -1,0 +1,246 @@
+import AVKit
+import UIKit
+import CoreMedia
+import CoreVideo
+
+/// Floating speed window via Picture in Picture.
+/// Renders the current up/down speed into a sample-buffer layer once per second.
+/// This is the only public-API way to keep a small overlay above other apps
+/// without jailbreak; the status bar itself cannot be modified.
+final class PiPController: NSObject, ObservableObject {
+    @Published var isActive = false
+    @Published var supported = AVPictureInPictureController.isPictureInPictureSupported()
+    /// true = detailed (down/up/type/session), false = simple (download only).
+    @Published var detailedMode = true
+
+    func toggleMode() {
+        detailedMode.toggle()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        renderFrame()
+    }
+
+    private let displayLayer = AVSampleBufferDisplayLayer()
+    private var pip: AVPictureInPictureController?
+    private var renderTimer: Timer?
+    weak var monitor: NetworkMonitor?
+
+    private let size = CGSize(width: 320, height: 160)
+    private var lastRenderedText = ""
+
+    func attach(to view: UIView) {
+        if displayLayer.superlayer == nil {
+            displayLayer.videoGravity = .resizeAspect
+            displayLayer.backgroundColor = UIColor.black.cgColor
+            // Live PiP needs a control timebase tied to the host clock,
+            // otherwise enqueued frames may never be presented.
+            var timebase: CMTimebase?
+            CMTimebaseCreateWithSourceClock(
+                allocator: kCFAllocatorDefault,
+                sourceClock: CMClockGetHostTimeClock(),
+                timebaseOut: &timebase
+            )
+            if let timebase {
+                CMTimebaseSetRate(timebase, rate: 1.0)
+                displayLayer.controlTimebase = timebase
+            }
+            view.layer.addSublayer(displayLayer)
+        }
+        // The layer must be visibly on screen (not 2x2 / hidden),
+        // or startPictureInPicture silently fails.
+        displayLayer.frame = view.bounds
+        renderFrame()
+    }
+
+    func toggle() {
+        if isActive {
+            pip?.stopPictureInPicture()
+        } else {
+            start()
+        }
+    }
+
+    private func start() {
+        guard supported else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch { /* PiP may still work without audio session */ }
+
+        if pip == nil {
+            let source = AVPictureInPictureController.ContentSource(
+                sampleBufferDisplayLayer: displayLayer,
+                playbackDelegate: self
+            )
+            pip = AVPictureInPictureController(contentSource: source)
+            pip?.delegate = self
+            pip?.canStartPictureInPictureAutomaticallyFromInline = false
+        }
+        renderFrame()
+        startRendering()
+        pip?.startPictureInPicture()
+    }
+
+    private func startRendering() {
+        renderTimer?.invalidate()
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.renderFrame()
+        }
+        t.tolerance = 0.25
+        RunLoop.main.add(t, forMode: .common)
+        renderTimer = t
+    }
+
+    private func stopRendering() {
+        renderTimer?.invalidate()
+        renderTimer = nil
+    }
+
+    private func renderFrame() {
+        guard let monitor else { return }
+        let downText = "↓ " + NetworkMonitor.format(monitor.download)
+        let upText = "↑ " + NetworkMonitor.format(monitor.upload)
+        let frameKey = "\(detailedMode)|\(downText)|\(upText)|\(monitor.connectionType)"
+        if frameKey == lastRenderedText { return }
+        lastRenderedText = frameKey
+
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            // Dark gradient so the floating window matches the glass UI.
+            let colors = [
+                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: 0.96).cgColor,
+                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: 0.96).cgColor
+            ] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                         colors: colors, locations: [0, 1]) {
+                ctx.cgContext.drawLinearGradient(
+                    gradient,
+                    start: .zero,
+                    end: CGPoint(x: size.width, y: size.height),
+                    options: []
+                )
+            } else {
+                UIColor.black.withAlphaComponent(0.9).setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+            }
+            let downAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .semibold),
+                .foregroundColor: UIColor.systemGreen
+            ]
+            let upAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .regular),
+                .foregroundColor: UIColor.systemOrange
+            ]
+            if detailedMode {
+                (downText as NSString).draw(at: CGPoint(x: 24, y: 18), withAttributes: downAttrs)
+                (upText as NSString).draw(at: CGPoint(x: 24, y: 76), withAttributes: upAttrs)
+                let detailAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 20, weight: .medium),
+                    .foregroundColor: UIColor.white.withAlphaComponent(0.75)
+                ]
+                let detail = "\(monitor.connectionType) · 本次 ↓\(NetworkMonitor.formatTotal(monitor.sessionDown))"
+                (detail as NSString).draw(at: CGPoint(x: 24, y: 126), withAttributes: detailAttrs)
+            } else {
+                // Simple mode: one big download number, centred.
+                let bigAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 56, weight: .bold),
+                    .foregroundColor: UIColor.systemGreen
+                ]
+                let text = downText as NSString
+                let textSize = text.size(withAttributes: bigAttrs)
+                text.draw(at: CGPoint(x: (size.width - textSize.width) / 2,
+                                      y: (size.height - textSize.height) / 2),
+                          withAttributes: bigAttrs)
+            }
+        }
+        guard let cgImage = image.cgImage,
+              let buffer = Self.pixelBuffer(from: cgImage, size: size),
+              let sample = Self.sampleBuffer(from: buffer) else { return }
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+        }
+        displayLayer.enqueue(sample)
+    }
+
+    private static func pixelBuffer(from cgImage: CGImage, size: CGSize) -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault,
+                                  Int(size.width), Int(size.height),
+                                  kCVPixelFormatType_32BGRA,
+                                  attrs as CFDictionary,
+                                  &buffer) == kCVReturnSuccess,
+              let pixelBuffer = buffer else { return nil }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let context = CGContext(
+            data: CVPixelBufferGetBaseAddress(pixelBuffer),
+            width: Int(size.width), height: Int(size.height),
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        context.draw(cgImage, in: CGRect(origin: .zero, size: size))
+        return pixelBuffer
+    }
+
+    private static func sampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &format
+        ) == noErr, let format else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 1),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: format,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample
+        ) == noErr else { return nil }
+        return sample
+    }
+}
+
+extension PiPController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        isActive = true
+        startRendering()
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        isActive = false
+        stopRendering()
+        lastRenderedText = ""
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: Error) {
+        isActive = false
+        stopRendering()
+    }
+}
+
+extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    setPlaying playing: Bool) {}
+    func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { false }
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    skipByInterval skipInterval: CMTime,
+                                    completion: @escaping () -> Void) { completion() }
+}
