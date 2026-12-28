@@ -45,8 +45,13 @@ final class NetworkMonitor: ObservableObject {
         // Counters wrap/reset on reboot or interface reset; clamp negatives to 0.
         let dDown = counters.down >= prev.down ? counters.down - prev.down : 0
         let dUp = counters.up >= prev.up ? counters.up - prev.up : 0
-        download = Double(dDown) / dt
-        upload = Double(dUp) / dt
+        // Interface switches (Wi-Fi <-> cellular) can make counters jump
+        // by gigabytes in one tick; clamp implausible rates to 0 rather
+        // than flashing an absurd number / poisoning the peak.
+        let rawDown = Double(dDown) / dt
+        let rawUp = Double(dUp) / dt
+        download = rawDown > 10_000_000_000 ? 0 : rawDown
+        upload = rawUp > 10_000_000_000 ? 0 : rawUp
         sessionDown += dDown
         sessionUp += dUp
         peakDown = max(peakDown, download)

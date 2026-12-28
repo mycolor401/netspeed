@@ -20,8 +20,10 @@ struct PiPHostView: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: PiPHostUIView, context: Context) {
+        // Called on every SwiftUI update (monitor publishes ~1x/s).
+        // Attaching/rendering here caused layout-pass churn; layoutSubviews
+        // handles geometry, this only keeps the controller reference fresh.
         uiView.controller = controller
-        controller.attach(to: uiView)
     }
 }
 
@@ -74,6 +76,7 @@ struct ContentView: View {
     @State private var isDraggingPreview = false
     @State private var appeared = false
     @State private var modePulse = false
+    @State private var lastDragEndedAt = Date.distantPast
 
     var body: some View {
         ZStack {
@@ -265,6 +268,11 @@ struct ContentView: View {
                 .animation(.spring(response: 0.30, dampingFraction: 0.60),
                            value: modePulse)
 
+            if let error = pip.lastError {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.red.opacity(0.9))
+            }
             Text("点按切换细长条 / 详细 / 简洁 · 长按拖动预览")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.55))
@@ -280,6 +288,9 @@ struct ContentView: View {
     /// with haptic feedback the moment the long press engages.
     private var previewGesture: some Gesture {
         let tap = TapGesture().onEnded {
+            // A long-press drag also ends with a tap on release; don't
+            // cycle the mode right after dragging the preview.
+            guard Date().timeIntervalSince(lastDragEndedAt) > 0.3 else { return }
             pip.monitor = monitor
             pip.toggleMode()
         }
@@ -301,15 +312,19 @@ struct ContentView: View {
                 }
             }
             .onEnded { _ in
+                if isDraggingPreview { lastDragEndedAt = Date() }
                 isDraggingPreview = false
                 lastDragOffset = dragOffset
             }
-        return tap.exclusively(before: longDrag)
+        // exclusively(before:) made the long press wait for the tap to
+        // fail, which only happens on release/movement — long-press
+        // effectively never engaged and the preview felt dead.
+        return tap.simultaneously(with: longDrag)
     }
 
     @ViewBuilder
     private var toggleButton: some View {
-        let label = Label(pip.isActive ? "关闭悬浮窗" : "开启悬浮网速窗",
+        let label = Label(pip.isActive ? "关闭悬浮窗" : (pip.isStarting ? "正在开启…" : "开启悬浮网速窗"),
                           systemImage: pip.isActive ? "pip.exit" : "pip.enter")
             .font(.headline)
             .padding(.horizontal, 10)
@@ -322,7 +337,7 @@ struct ContentView: View {
             } label: { label }
             .buttonStyle(.glassProminent)
             .tint(.green)
-            .disabled(!pip.supported)
+            .disabled(!pip.supported || pip.isStarting)
         } else {
             Button {
                 pip.monitor = monitor
@@ -331,7 +346,7 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .tint(.green)
             .clipShape(Capsule())
-            .disabled(!pip.supported)
+            .disabled(!pip.supported || pip.isStarting)
         }
     }
 }

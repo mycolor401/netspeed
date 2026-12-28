@@ -9,6 +9,11 @@ import CoreVideo
 /// without jailbreak; the status bar itself cannot be modified.
 final class PiPController: NSObject, ObservableObject {
     @Published var isActive = false
+    /// True between tapping start and the system confirming PiP started.
+    /// Without it, repeated taps re-enter start() and a failed start
+    /// leaves the button looking dead ("pressed it, nothing happens").
+    @Published var isStarting = false
+    @Published var lastError: String?
     @Published var supported = AVPictureInPictureController.isPictureInPictureSupported()
     /// Floating-window layout. Bar (default) mimics a status-bar readout:
     /// one translucent strip, meant to be dragged to the top of the screen.
@@ -67,20 +72,42 @@ final class PiPController: NSObject, ObservableObject {
         }
         // The layer must be visibly on screen (not 2x2 / hidden),
         // or startPictureInPicture silently fails.
-        displayLayer.frame = view.bounds
-        renderFrame()
+        // attach() is called from layoutSubviews/updateUIView, which fire
+        // constantly (every monitor publish, every animation frame of a
+        // mode switch). Only touch the layer when bounds actually change,
+        // and never render from inside a layout pass.
+        if displayLayer.frame != view.bounds {
+            displayLayer.frame = view.bounds
+        }
     }
 
     func toggle() {
         if isActive {
             pip?.stopPictureInPicture()
-        } else {
+        } else if !isStarting {
             start()
         }
     }
 
     private func start() {
-        guard supported else { return }
+        guard supported, !isStarting else { return }
+        // PiP silently refuses to start if the source layer is not in a
+        // visible window (e.g. preview scrolled off screen). Surface it
+        // instead of looking frozen/dead.
+        guard displayLayer.superlayer != nil,
+              displayLayer.bounds.width > 10, displayLayer.bounds.height > 10 else {
+            lastError = "预览窗不在屏幕上，滚回预览处再开启"
+            return
+        }
+        isStarting = true
+        lastError = nil
+        // If the system neither starts nor reports failure, unstick the UI.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.isStarting, !self.isActive else { return }
+            self.isStarting = false
+            self.stopRendering()
+            self.lastError = "悬浮窗启动超时，再点一次试试"
+        }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -235,10 +262,13 @@ final class PiPController: NSObject, ObservableObject {
         }
         guard let cgImage = image.cgImage,
               let buffer = Self.pixelBuffer(from: cgImage, size: size),
-              let sample = Self.sampleBuffer(from: buffer) else { return }
+              let sample = Self.sampleBuffer(from: buffer,
+                                             timebase: displayLayer.controlTimebase) else { return }
         if displayLayer.status == .failed {
             displayLayer.flush()
+            lastRenderedText = ""
         }
+        guard displayLayer.isReadyForMoreMediaData else { return }
         displayLayer.enqueue(sample)
     }
 
@@ -268,7 +298,8 @@ final class PiPController: NSObject, ObservableObject {
         return pixelBuffer
     }
 
-    private static func sampleBuffer(from pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
+    private static func sampleBuffer(from pixelBuffer: CVPixelBuffer,
+                                     timebase: CMTimebase?) -> CMSampleBuffer? {
         var format: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,
@@ -276,9 +307,15 @@ final class PiPController: NSObject, ObservableObject {
             formatDescriptionOut: &format
         ) == noErr, let format else { return nil }
 
+        // PTS must be in the control timebase's timeline. The timebase
+        // starts near zero; stamping frames with host-clock uptime
+        // (hundreds of thousands of seconds) schedules them in the far
+        // future and the PiP window freezes on a black/stale frame.
+        let pts = timebase.map { CMTimebaseGetTime($0) }
+            ?? CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 1),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
         var sample: CMSampleBuffer?
@@ -296,10 +333,15 @@ final class PiPController: NSObject, ObservableObject {
 extension PiPController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         isActive = true
+        isStarting = false
+        lastError = nil
+        lastRenderedText = ""
+        renderFrame()
         startRendering()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         isActive = false
+        isStarting = false
         stopRendering()
         lastRenderedText = ""
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -307,7 +349,9 @@ extension PiPController: AVPictureInPictureControllerDelegate {
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
         isActive = false
+        isStarting = false
         stopRendering()
+        lastError = "悬浮窗启动失败：\(error.localizedDescription)"
     }
 }
 
