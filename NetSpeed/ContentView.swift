@@ -102,7 +102,7 @@ struct ContentView: View {
             pip.monitor = monitor
             appeared = true
         }
-        .onChange(of: pip.detailedMode) { _, _ in
+        .onChange(of: pip.mode) { _, _ in
             // Quick spring pulse on the preview when the mode flips.
             modePulse = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
@@ -238,14 +238,16 @@ struct ContentView: View {
             HStack {
                 Text("悬浮窗预览")
                 Spacer()
-                Text(pip.detailedMode ? "详细模式" : "简洁模式")
+                Text(pip.mode.label)
                     .foregroundStyle(.green)
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white.opacity(0.7))
 
             PiPHostView(controller: pip)
-                .frame(width: 260, height: 130)
+                .frame(width: pip.mode == .bar ? 320 : 260,
+                       height: pip.mode == .bar ? 55 : 130)
+                .animation(.spring(response: 0.35, dampingFraction: 0.8), value: pip.mode)
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(.white.opacity(isDraggingPreview ? 0.6 : 0.25),
@@ -263,18 +265,18 @@ struct ContentView: View {
                 .animation(.spring(response: 0.30, dampingFraction: 0.60),
                            value: modePulse)
 
-            Text("点按切换详细 / 简洁 · 长按拖动预览")
+            Text("点按切换细长条 / 详细 / 简洁 · 长按拖动预览")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.55))
         }
         .padding(20)
         .frame(maxWidth: .infinity)
         .glassCard(cornerRadius: 28)
-        .sensoryFeedback(.impact(weight: .medium), trigger: pip.detailedMode)
+        .sensoryFeedback(.impact(weight: .medium), trigger: pip.mode)
         .sensoryFeedback(.impact(weight: .heavy), trigger: isDraggingPreview)
     }
 
-    /// Tap = toggle detailed/simple. Long-press then drag = move the preview,
+    /// Tap = cycle bar/detailed/simple. Long-press then drag = move the preview,
     /// with haptic feedback the moment the long press engages.
     private var previewGesture: some Gesture {
         let tap = TapGesture().onEnded {

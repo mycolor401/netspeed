@@ -10,12 +10,27 @@ import CoreVideo
 final class PiPController: NSObject, ObservableObject {
     @Published var isActive = false
     @Published var supported = AVPictureInPictureController.isPictureInPictureSupported()
-    /// true = detailed (down/up/type/session), false = simple (download only).
-    @Published var detailedMode = true
+    /// Floating-window layout. Bar (default) mimics a status-bar readout:
+    /// one translucent strip, meant to be dragged to the top of the screen.
+    enum Mode: CaseIterable {
+        case bar        // ↓ down  ↑ up on one line, ~6:1 strip
+        case detailed   // down/up/type/session card
+        case simple     // one big download number
+        var label: String {
+            switch self {
+            case .bar: return "细长条"
+            case .detailed: return "详细模式"
+            case .simple: return "简洁模式"
+            }
+        }
+    }
+    @Published var mode: Mode = .bar
 
     func toggleMode() {
-        detailedMode.toggle()
+        let all = Mode.allCases
+        mode = all[((all.firstIndex(of: mode) ?? 0) + 1) % all.count]
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        lastRenderedText = ""
         renderFrame()
     }
 
@@ -24,7 +39,12 @@ final class PiPController: NSObject, ObservableObject {
     private var renderTimer: Timer?
     weak var monitor: NetworkMonitor?
 
-    private let size = CGSize(width: 320, height: 160)
+    /// Render size per mode. Bar is 560x96 (~5.8:1): wider ratios get
+    /// letterboxed/clamped by the system PiP window, this stays a strip
+    /// while remaining inside what PiP accepts.
+    private var size: CGSize {
+        mode == .bar ? CGSize(width: 560, height: 96) : CGSize(width: 320, height: 160)
+    }
     private var lastRenderedText = ""
 
     func attach(to view: UIView) {
@@ -100,7 +120,7 @@ final class PiPController: NSObject, ObservableObject {
         guard let monitor else { return }
         let downText = "↓ " + NetworkMonitor.format(monitor.download)
         let upText = "↑ " + NetworkMonitor.format(monitor.upload)
-        let frameKey = "\(detailedMode)|\(downText)|\(upText)|\(monitor.connectionType)"
+        let frameKey = "\(mode)|\(downText)|\(upText)|\(monitor.connectionType)"
         if frameKey == lastRenderedText { return }
         lastRenderedText = frameKey
 
@@ -108,8 +128,8 @@ final class PiPController: NSObject, ObservableObject {
         let image = renderer.image { ctx in
             // Dark gradient so the floating window matches the glass UI.
             let colors = [
-                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: 0.96).cgColor,
-                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: 0.96).cgColor
+                UIColor(red: 0.05, green: 0.10, blue: 0.16, alpha: mode == .bar ? 0.82 : 0.96).cgColor,
+                UIColor(red: 0.02, green: 0.05, blue: 0.08, alpha: mode == .bar ? 0.82 : 0.96).cgColor
             ] as CFArray
             if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
                                          colors: colors, locations: [0, 1]) {
@@ -131,7 +151,27 @@ final class PiPController: NSObject, ObservableObject {
                 .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .regular),
                 .foregroundColor: UIColor.systemOrange
             ]
-            if detailedMode {
+            if mode == .bar {
+                // One line, vertically centred: ↓ green, ↑ orange.
+                let barDown: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 42, weight: .semibold),
+                    .foregroundColor: UIColor.systemGreen
+                ]
+                let barUp: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 42, weight: .regular),
+                    .foregroundColor: UIColor.systemOrange
+                ]
+                let d = downText as NSString
+                let u = upText as NSString
+                let gap: CGFloat = 36
+                let total = d.size(withAttributes: barDown).width + gap
+                    + u.size(withAttributes: barUp).width
+                let x = max(16, (size.width - total) / 2)
+                let y = (size.height - d.size(withAttributes: barDown).height) / 2
+                d.draw(at: CGPoint(x: x, y: y), withAttributes: barDown)
+                u.draw(at: CGPoint(x: x + d.size(withAttributes: barDown).width + gap, y: y),
+                       withAttributes: barUp)
+            } else if mode == .detailed {
                 (downText as NSString).draw(at: CGPoint(x: 24, y: 18), withAttributes: downAttrs)
                 (upText as NSString).draw(at: CGPoint(x: 24, y: 76), withAttributes: upAttrs)
                 let detailAttrs: [NSAttributedString.Key: Any] = [
