@@ -273,6 +273,9 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.red.opacity(0.9))
             }
+            Text("图层：\(pip.renderState) · 已送帧 \(pip.enqueuedFrames)")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.45))
             Text("点按切换细长条 / 详细 / 简洁 · 长按拖动预览")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.55))

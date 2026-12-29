@@ -1,4 +1,5 @@
 import AVKit
+import AVFoundation
 import UIKit
 import CoreMedia
 import CoreVideo
@@ -14,6 +15,10 @@ final class PiPController: NSObject, ObservableObject {
     /// leaves the button looking dead ("pressed it, nothing happens").
     @Published var isStarting = false
     @Published var lastError: String?
+    /// Lightweight diagnostics shown under the in-app preview, so a black
+    /// window can be told apart from "no frames were ever handed over".
+    @Published private(set) var renderState = "未渲染"
+    @Published private(set) var enqueuedFrames = 0
     @Published var supported = AVPictureInPictureController.isPictureInPictureSupported()
     /// Floating-window layout. Bar (default) mimics a status-bar readout:
     /// one translucent strip, meant to be dragged to the top of the screen.
@@ -52,6 +57,10 @@ final class PiPController: NSObject, ObservableObject {
     }
     private var lastRenderedText = ""
     private var lastEnqueueAt = Date.distantPast
+    private var pendingRetry = false
+
+    /// iOS 17+ routes sample-buffer work through the layer's renderer.
+    private var renderer: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
 
     func attach(to view: UIView) {
         if displayLayer.superlayer == nil {
@@ -271,26 +280,54 @@ final class PiPController: NSObject, ObservableObject {
               let buffer = Self.pixelBuffer(from: cgImage, size: size),
               let sample = Self.sampleBuffer(from: buffer,
                                              timebase: displayLayer.controlTimebase) else { return }
-        if displayLayer.status == .failed {
-            displayLayer.flush()
+        if renderer.status == .failed {
+            renderer.flush()
             lastRenderedText = ""
+            setRenderState("图层失败，已重置")
         }
         // Only mark the frame as rendered AFTER it is actually enqueued.
         // Previously the dedup key was set before this guard: the frame
         // rendered in didStart was dropped (layer not ready yet), the
         // key stuck, and with speed at 0 B/s every later frame was
         // deduped away — PiP stayed pure black with no text.
-        guard displayLayer.isReadyForMoreMediaData else { return }
-        displayLayer.enqueue(sample)
+        guard renderer.isReadyForMoreMediaData else {
+            // Checking only once per second can miss the ready window
+            // entirely; retry shortly instead of waiting for the next tick.
+            setRenderState("等待图层就绪")
+            scheduleRetry()
+            return
+        }
+        renderer.enqueue(sample)
+        enqueuedFrames += 1
+        setRenderState("已送帧 \(enqueuedFrames)")
         lastRenderedText = frameKey
         lastEnqueueAt = Date()
     }
 
+    private func setRenderState(_ value: String) {
+        if renderState != value { renderState = value }
+    }
+
+    private func scheduleRetry() {
+        guard !pendingRetry, isStarting || isActive else { return }
+        pendingRetry = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            self.pendingRetry = false
+            self.renderFrame()
+        }
+    }
+
     private static func pixelBuffer(from cgImage: CGImage, size: CGSize) -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
+        // A pixel buffer that is not backed by an IOSurface can be shown
+        // in the Simulator but renders as a black/empty frame on a real
+        // device in AVSampleBufferDisplayLayer (and therefore in PiP).
+        // The IOSurface backing is mandatory on hardware.
         let attrs: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
         ]
         guard CVPixelBufferCreate(kCFAllocatorDefault,
                                   Int(size.width), Int(size.height),
