@@ -60,7 +60,7 @@ final class PiPController: NSObject, ObservableObject {
     private var pendingRetry = false
 
     /// iOS 17+ routes sample-buffer work through the layer's renderer.
-    private var renderer: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
+    private var videoRenderer: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
 
     func attach(to view: UIView) {
         if displayLayer.superlayer == nil {
@@ -280,8 +280,8 @@ final class PiPController: NSObject, ObservableObject {
               let buffer = Self.pixelBuffer(from: cgImage, size: size),
               let sample = Self.sampleBuffer(from: buffer,
                                              timebase: displayLayer.controlTimebase) else { return }
-        if renderer.status == .failed {
-            renderer.flush()
+        if videoRenderer.status == .failed {
+            videoRenderer.flush()
             lastRenderedText = ""
             setRenderState("图层失败，已重置")
         }
@@ -290,14 +290,14 @@ final class PiPController: NSObject, ObservableObject {
         // rendered in didStart was dropped (layer not ready yet), the
         // key stuck, and with speed at 0 B/s every later frame was
         // deduped away — PiP stayed pure black with no text.
-        guard renderer.isReadyForMoreMediaData else {
+        guard videoRenderer.isReadyForMoreMediaData else {
             // Checking only once per second can miss the ready window
             // entirely; retry shortly instead of waiting for the next tick.
             setRenderState("等待图层就绪")
             scheduleRetry()
             return
         }
-        renderer.enqueue(sample)
+        videoRenderer.enqueue(sample)
         enqueuedFrames += 1
         setRenderState("已送帧 \(enqueuedFrames)")
         lastRenderedText = frameKey
