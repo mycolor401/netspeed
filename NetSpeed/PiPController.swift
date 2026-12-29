@@ -49,11 +49,13 @@ final class PiPController: NSObject, ObservableObject {
     private var renderTimer: Timer?
     weak var monitor: NetworkMonitor?
 
-    /// Render size per mode. Bar is 640x80 (8:1): wider ratios get
-    /// letterboxed/clamped by the system PiP window, this stays a strip
-    /// while remaining inside what PiP accepts.
+    /// Render size per mode. A PiP window's on-screen size follows the
+    /// video aspect ratio (fixed default width with a floor on height), so
+    /// 560x160 (3.5:1) lands near 190x54 pt -- a compact pill about half the
+    /// width of the old 640x80 (8:1) canvas, which hit the height floor and
+    /// stretched to almost the full screen width.
     private var size: CGSize {
-        mode == .bar ? CGSize(width: 640, height: 80) : CGSize(width: 320, height: 160)
+        mode == .bar ? CGSize(width: 560, height: 160) : CGSize(width: 320, height: 160)
     }
     private var lastRenderedText = ""
     private var lastEnqueueAt = Date.distantPast
@@ -169,111 +171,13 @@ final class PiPController: NSObject, ObservableObject {
 
         let renderer = UIGraphicsImageRenderer(size: size)
         let image = renderer.image { ctx in
-            // Faux Liquid Glass: a PiP frame is just a bitmap, it cannot use
-            // the real glassEffect material or refract the app underneath.
-            // Fake it statically per frame: vertical translucent gradient
-            // (lighter at the top, like light catching glass), a bright
-            // top highlight line, and a hairline white border.
-            let baseAlpha: CGFloat = mode == .bar ? 0.88 : 0.94
-            let colors = [
-                UIColor(red: 0.22, green: 0.36, blue: 0.52, alpha: baseAlpha).cgColor,
-                UIColor(red: 0.10, green: 0.20, blue: 0.32, alpha: baseAlpha).cgColor,
-                UIColor(red: 0.05, green: 0.12, blue: 0.20, alpha: baseAlpha).cgColor
-            ] as CFArray
-            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                         colors: colors, locations: [0, 0.45, 1]) {
-                ctx.cgContext.drawLinearGradient(
-                    gradient,
-                    start: .zero,
-                    end: CGPoint(x: 0, y: size.height),
-                    options: []
-                )
-            } else {
-                UIColor.black.withAlphaComponent(0.9).setFill()
-                ctx.fill(CGRect(origin: .zero, size: size))
-            }
-            // Top sheen: soft white wash fading out over the upper third.
-            let sheen = [
-                UIColor.white.withAlphaComponent(0.20).cgColor,
-                UIColor.white.withAlphaComponent(0).cgColor
-            ] as CFArray
-            if let sheenGradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                              colors: sheen, locations: [0, 1]) {
-                ctx.cgContext.saveGState()
-                ctx.cgContext.clip(to: CGRect(x: 0, y: 0,
-                                              width: size.width,
-                                              height: size.height * 0.38))
-                ctx.cgContext.drawLinearGradient(
-                    sheenGradient,
-                    start: .zero,
-                    end: CGPoint(x: 0, y: size.height * 0.38),
-                    options: []
-                )
-                ctx.cgContext.restoreGState()
-            }
-            // Hairline border + crisp top highlight, inset so the system
-            // PiP corner rounding doesn't clip them away.
-            let cornerRadius: CGFloat = mode == .bar ? 28 : 36
-            let borderRect = CGRect(origin: .zero, size: size).insetBy(dx: 1.5, dy: 1.5)
-            let border = UIBezierPath(roundedRect: borderRect, cornerRadius: cornerRadius)
-            UIColor.white.withAlphaComponent(0.28).setStroke()
-            border.lineWidth = 1.5
-            border.stroke()
-            let highlight = UIBezierPath()
-            highlight.move(to: CGPoint(x: cornerRadius, y: 2))
-            highlight.addLine(to: CGPoint(x: size.width - cornerRadius, y: 2))
-            UIColor.white.withAlphaComponent(0.55).setStroke()
-            highlight.lineWidth = 2
-            highlight.lineCapStyle = .round
-            highlight.stroke()
-            let downAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 44, weight: .semibold),
-                .foregroundColor: UIColor.systemGreen
-            ]
-            let upAttrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .regular),
-                .foregroundColor: UIColor.systemOrange
-            ]
+            drawBackground(in: ctx.cgContext, size: size)
             if mode == .bar {
-                // One line, vertically centred: ↓ green, ↑ orange.
-                let barDown: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 38, weight: .semibold),
-                    .foregroundColor: UIColor.systemGreen
-                ]
-                let barUp: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 38, weight: .regular),
-                    .foregroundColor: UIColor.systemOrange
-                ]
-                let d = downText as NSString
-                let u = upText as NSString
-                let gap: CGFloat = 36
-                let total = d.size(withAttributes: barDown).width + gap
-                    + u.size(withAttributes: barUp).width
-                let x = max(16, (size.width - total) / 2)
-                let y = (size.height - d.size(withAttributes: barDown).height) / 2
-                d.draw(at: CGPoint(x: x, y: y), withAttributes: barDown)
-                u.draw(at: CGPoint(x: x + d.size(withAttributes: barDown).width + gap, y: y),
-                       withAttributes: barUp)
+                drawBar(in: ctx.cgContext, monitor: monitor, size: size)
             } else if mode == .detailed {
-                (downText as NSString).draw(at: CGPoint(x: 24, y: 18), withAttributes: downAttrs)
-                (upText as NSString).draw(at: CGPoint(x: 24, y: 76), withAttributes: upAttrs)
-                let detailAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 20, weight: .medium),
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.75)
-                ]
-                let detail = "\(monitor.connectionType) · 本次 ↓\(NetworkMonitor.formatTotal(monitor.sessionDown))"
-                (detail as NSString).draw(at: CGPoint(x: 24, y: 126), withAttributes: detailAttrs)
+                drawDetailed(in: ctx.cgContext, monitor: monitor, size: size)
             } else {
-                // Simple mode: one big download number, centred.
-                let bigAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.monospacedDigitSystemFont(ofSize: 56, weight: .bold),
-                    .foregroundColor: UIColor.systemGreen
-                ]
-                let text = downText as NSString
-                let textSize = text.size(withAttributes: bigAttrs)
-                text.draw(at: CGPoint(x: (size.width - textSize.width) / 2,
-                                      y: (size.height - textSize.height) / 2),
-                          withAttributes: bigAttrs)
+                drawSimple(in: ctx.cgContext, monitor: monitor, size: size)
             }
         }
         guard let cgImage = image.cgImage,
@@ -302,6 +206,147 @@ final class PiPController: NSObject, ObservableObject {
         setRenderState("已送帧 \(enqueuedFrames)")
         lastRenderedText = frameKey
         lastEnqueueAt = Date()
+    }
+
+
+    // MARK: - Modern glass drawing
+
+    private static let accentDown = UIColor(red: 0.33, green: 0.88, blue: 0.58, alpha: 1)
+    private static let accentUp = UIColor(red: 1.00, green: 0.66, blue: 0.30, alpha: 1)
+
+    private static func symbol(_ name: String, pointSize: CGFloat, weight: UIImage.SymbolWeight, color: UIColor) -> UIImage? {
+        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        return UIImage(systemName: name, withConfiguration: config)?
+            .withTintColor(color, renderingMode: .alwaysOriginal)
+    }
+
+    /// Neutral graphite "liquid glass" panel. A PiP frame is an opaque video
+    /// bitmap, so instead of the old navy gloss it uses a low-saturation dark
+    /// gradient with a restrained top light and a hairline rim.
+    private func drawBackground(in cg: CGContext, size: CGSize) {
+        let rect = CGRect(origin: .zero, size: size)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let top = UIColor(red: 0.20, green: 0.21, blue: 0.235, alpha: 1).cgColor
+        let bottom = UIColor(red: 0.075, green: 0.08, blue: 0.092, alpha: 1).cgColor
+        if let gradient = CGGradient(colorsSpace: space, colors: [top, bottom] as CFArray, locations: [0, 1]) {
+            cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+        } else {
+            cg.setFillColor(bottom)
+            cg.fill(rect)
+        }
+        let radius: CGFloat = mode == .bar ? size.height / 2 : 40
+        cg.saveGState()
+        cg.addPath(UIBezierPath(roundedRect: rect, cornerRadius: radius).cgPath)
+        cg.clip()
+        if let sheen = CGGradient(colorsSpace: space,
+                                  colors: [UIColor.white.withAlphaComponent(0.12).cgColor,
+                                           UIColor.white.withAlphaComponent(0).cgColor] as CFArray,
+                                  locations: [0, 1]) {
+            cg.drawLinearGradient(sheen, start: .zero, end: CGPoint(x: 0, y: size.height * 0.45), options: [])
+        }
+        cg.restoreGState()
+        let rim = UIBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: max(0, radius - 1))
+        cg.addPath(rim.cgPath)
+        cg.setStrokeColor(UIColor.white.withAlphaComponent(0.14).cgColor)
+        cg.setLineWidth(1.5)
+        cg.strokePath()
+    }
+
+    private func drawBar(in cg: CGContext, monitor: NetworkMonitor, size: CGSize) {
+        let d = NetworkMonitor.format(monitor.download) as NSString
+        let u = NetworkMonitor.format(monitor.upload) as NSString
+        let dAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 42, weight: .semibold),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.96)
+        ]
+        let uAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.66)
+        ]
+        let downIcon = Self.symbol("arrow.down", pointSize: 33, weight: .bold, color: Self.accentDown)
+        let upIcon = Self.symbol("arrow.up", pointSize: 28, weight: .bold, color: Self.accentUp)
+        let dIconW = downIcon?.size.width ?? 0
+        let uIconW = upIcon?.size.width ?? 0
+        let iconGap: CGFloat = 7
+        let dividerGap: CGFloat = 22
+        let dividerW: CGFloat = 1.5
+        let dTextSize = d.size(withAttributes: dAttrs)
+        let uTextSize = u.size(withAttributes: uAttrs)
+        let total = dIconW + iconGap + dTextSize.width + dividerGap * 2 + dividerW + uIconW + iconGap + uTextSize.width
+        var x = max(18, (size.width - total) / 2)
+        let midY = size.height / 2
+        if let icon = downIcon {
+            icon.draw(in: CGRect(x: x, y: midY - icon.size.height / 2, width: icon.size.width, height: icon.size.height))
+        }
+        x += dIconW + iconGap
+        d.draw(at: CGPoint(x: x, y: midY - dTextSize.height / 2), withAttributes: dAttrs)
+        x += dTextSize.width + dividerGap
+        cg.setFillColor(UIColor.white.withAlphaComponent(0.16).cgColor)
+        cg.fill(CGRect(x: x, y: midY - 17, width: dividerW, height: 34))
+        x += dividerW + dividerGap
+        if let icon = upIcon {
+            icon.draw(in: CGRect(x: x, y: midY - icon.size.height / 2, width: icon.size.width, height: icon.size.height))
+        }
+        x += uIconW + iconGap
+        u.draw(at: CGPoint(x: x, y: midY - uTextSize.height / 2), withAttributes: uAttrs)
+    }
+
+    private func drawDetailed(in cg: CGContext, monitor: NetworkMonitor, size: CGSize) {
+        let d = NetworkMonitor.format(monitor.download) as NSString
+        let u = NetworkMonitor.format(monitor.upload) as NSString
+        let dAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 32, weight: .semibold),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.96)
+        ]
+        let uAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 24, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.66)
+        ]
+        if let icon = Self.symbol("arrow.down", pointSize: 24, weight: .bold, color: Self.accentDown) {
+            icon.draw(in: CGRect(x: 26, y: 24, width: icon.size.width, height: icon.size.height))
+        }
+        d.draw(at: CGPoint(x: 56, y: 20), withAttributes: dAttrs)
+        let typeAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 16, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.5)
+        ]
+        let typeStr = monitor.connectionType as NSString
+        let typeSize = typeStr.size(withAttributes: typeAttrs)
+        typeStr.draw(at: CGPoint(x: size.width - 26 - typeSize.width, y: 28), withAttributes: typeAttrs)
+        if let icon = Self.symbol("arrow.up", pointSize: 19, weight: .bold, color: Self.accentUp) {
+            icon.draw(in: CGRect(x: 26, y: 78, width: icon.size.width, height: icon.size.height))
+        }
+        u.draw(at: CGPoint(x: 56, y: 72), withAttributes: uAttrs)
+        let totalAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.42)
+        ]
+        let totalStr = "本次 ↓ \(NetworkMonitor.formatTotal(monitor.sessionDown))" as NSString
+        totalStr.draw(at: CGPoint(x: 26, y: 124), withAttributes: totalAttrs)
+    }
+
+    private func drawSimple(in cg: CGContext, monitor: NetworkMonitor, size: CGSize) {
+        let d = NetworkMonitor.format(monitor.download) as NSString
+        let bigAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 46, weight: .bold),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.96)
+        ]
+        let textSize = d.size(withAttributes: bigAttrs)
+        let icon = Self.symbol("arrow.down", pointSize: 30, weight: .bold, color: Self.accentDown)
+        let iconW = icon?.size.width ?? 0
+        let gap: CGFloat = 6
+        let startX = (size.width - (iconW + gap + textSize.width)) / 2
+        if let icon {
+            icon.draw(in: CGRect(x: startX, y: 54 - icon.size.height / 2, width: icon.size.width, height: icon.size.height))
+        }
+        d.draw(at: CGPoint(x: startX + iconW + gap, y: 54 - textSize.height / 2), withAttributes: bigAttrs)
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 17, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.5)
+        ]
+        let sub = "↑ \(NetworkMonitor.format(monitor.upload)) · \(monitor.connectionType)" as NSString
+        let subSize = sub.size(withAttributes: subAttrs)
+        sub.draw(at: CGPoint(x: (size.width - subSize.width) / 2, y: 112), withAttributes: subAttrs)
     }
 
     private func setRenderState(_ value: String) {
